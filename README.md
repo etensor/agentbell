@@ -64,3 +64,7 @@ remind_max = 3
 
 Ghostty sets `GHOSTTY_SURFACE_ID` in every terminal and exposes a `present-surface` D-Bus action. The hook reads the id
 from the agent process that ran it, and the popup's activation token lets KWin raise the window.
+
+## License
+
+MIT
