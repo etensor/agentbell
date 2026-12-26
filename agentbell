@@ -1,0 +1,676 @@
+#!/usr/bin/python3
+"""agentbell - coding agents in Ghostty tabs call you on KDE, and wait for you.
+
+  agentbell hook AGENT done|failed|input|resume|clear   called by agent hooks (JSON on stdin)
+  agentbell watch                         live panel of every agent, for a split
+  agentbell next                          jump to the agent that has waited longest
+  agentbell list                          show who is waiting
+  agentbell clear                         dismiss every waiting call
+  agentbell test [done|failed|input]             fire a call for this tab
+
+Inside Ghostty the tab title shows the state (red needs you, cross failed, green
+done, blue working) and the split is tinted, but never while you are looking at it.
+
+One JSON file per waiting tab lives in $XDG_RUNTIME_DIR/agentbell. Each has a
+small detached process that owns the notification and handles the click.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import tomllib
+
+RUN = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "agentbell")
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "agentbell/config.toml")
+DEFAULTS = {
+    "sound": True,
+    "sound_done": "completion-success",
+    "sound_input": "dialog-question",
+    "sound_failed": "dialog-error",
+    "done_timeout": 0,           # seconds; 0 = stays until you deal with it
+    "popup": True,               # False = no KDE popups at all, only marks inside Ghostty
+    "popup_done_in_ghostty": False,  # when Ghostty is the active window, its tabs already show it
+    "mark_input": "🔴",
+    "mark_done": "🟢",
+    "mark_failed": "❌",
+    "mark_working": "🔵",
+    "tint_input": "#3a1218",     # split background while it waits; "" = no tint
+    "tint_done": "#0f2a1c",
+    "tint_failed": "#3a2410",
+    "remind_every": 120,         # seconds between reminders for "needs you"; 0 = never
+    "remind_max": 3,
+}
+NAMES = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity", "copilot": "Copilot", "hermes": "Hermes"}
+GHOSTTY = "com.mitchellh.ghostty"
+
+
+def config():
+    try:
+        with open(CONFIG, "rb") as f:
+            return DEFAULTS | tomllib.load(f)
+    except FileNotFoundError:
+        return DEFAULTS
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        print(f"agentbell: ignoring {CONFIG}: {e}", file=sys.stderr)
+        return DEFAULTS
+
+
+# ---------------------------------------------------------------- processes
+
+def stat(pid):
+    """(parent pid, controlling pts path or None), or None if it is gone."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            fields = f.read().rpartition(")")[2].split()
+    except OSError:
+        return None
+    dev = int(fields[4])
+    major, minor = (dev >> 8) & 0xFFF, (dev & 0xFF) | ((dev >> 12) & 0xFFF00)
+    return int(fields[1]), f"/dev/pts/{(major - 136) * 256 + minor}" if 136 <= major <= 143 else None
+
+
+def cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().decode(errors="replace").split("\0")
+    except OSError:
+        return []
+
+
+def environ(pid):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            pairs = (e.partition(b"=") for e in f.read().split(b"\0"))
+            return {k.decode(errors="replace"): v.decode(errors="replace") for k, _, v in pairs}
+    except OSError:
+        return {}
+
+
+def is_agent(pid, agent, argv=None):
+    # Node launchers carry the name in argv[1], native binaries in argv[0].
+    argv = argv or cmdline(pid)
+    names = argv[:1]
+    if argv and re.match(r"(python|node|bun|sh$|bash$)", os.path.basename(argv[0])):
+        names = argv[1:2]
+    if agent == "hermes" and "/.hermes/tools/" in "".join(argv[:1]):
+        return True
+    return any(os.path.basename(n) == agent for n in names)
+
+
+def find_agent(agent):
+    """The pid of the agent that ran this hook, if it is attached to a terminal.
+
+    Only the *nearest* agent process counts: a headless `claude -p` started by
+    another agent has no terminal of its own and must not ring its parent's tab.
+    """
+    pid = os.getppid()
+    while pid > 1:
+        st = stat(pid)
+        if not st:
+            return None
+        if is_agent(pid, agent):
+            return pid if st[1] else None
+        pid = st[0]
+    return None
+
+
+def find_surface(surface):
+    """A terminal process living in this Ghostty surface (for daemon-run hooks)."""
+    want = f"GHOSTTY_SURFACE_ID={surface}".encode()
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                env = f.read().split(b"\0")
+            if want not in env or b"HERDR_ENV=1" in env:
+                continue
+        except OSError:
+            continue
+        st = stat(int(pid))
+        if st and st[1]:
+            return int(pid)
+    return None
+
+
+# ----------------------------------------------------------- tab and split
+
+def tty_write(tty, text):
+    try:
+        fd = os.open(tty, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        os.write(fd, text.encode())
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def set_title(tty, text, tag=""):
+    tty_write(tty, "\033]0;" + re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", text)[:120] + tag + "\a")
+
+
+def set_tint(tty, color):
+    tty_write(tty, f"\033]11;{color}\a" if color else "\033]111\a")
+
+
+def last_read(tty):
+    """When the agent last received input: a key, or the focus event Ghostty
+    sends on a visit. The kernel rounds this to 8 seconds."""
+    try:
+        return os.stat(tty).st_atime
+    except OSError:
+        return None
+
+
+def caption():
+    """Title of the active window if that is Ghostty: its visible tab's title."""
+    try:
+        out = subprocess.run(["kdotool", "getactivewindow", "getwindowclassname", "getactivewindow", "getwindowname"],
+                             capture_output=True, text=True, timeout=2).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    cls, _, name = out.partition("\n")
+    return name.rstrip("\n") if cls.strip() == GHOSTTY else ""
+
+
+def looking_at(surface, tty, title):
+    """Is this the tab and split in front of you?
+
+    Ghostty will not say, but the window shows the focused split's title. So
+    put an invisible tag in ours and see whether it turns up there. A tab you
+    named by hand ignores that; learn_name() recorded such a name.
+    """
+    n, digits = int(hashlib.sha1(surface.encode()).hexdigest()[:8], 16), []
+    for _ in range(14):
+        n, d = divmod(n, 3)
+        digits.append("\u200b\u200c\u2060"[d])
+    tag = "".join(digits)
+    for _ in range(3):  # an agent may retitle between our write and the look
+        set_title(tty, title, tag)
+        time.sleep(0.08)
+        now = caption()
+        if tag in now:
+            return True
+        if not now:
+            return False
+        try:
+            with open(path_for(surface) + ".name") as f:
+                if f.read() == now:
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def learn_name(surface, tty, title):
+    """You just sent a prompt, so you are in this tab. If our title does not
+    show, the caption is a name you gave the tab."""
+    path = path_for(surface) + ".name"
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    if not looking_at(surface, tty, title) and (name := caption()):
+        with open(path, "w") as f:
+            f.write(name)
+
+
+def topic(agent, data, where):
+    """What to call the tab: the session's own title if the agent shares it."""
+    if name := first(data, "conversation_title"):
+        return name
+    if agent == "claude" and (path := data.get("transcript_path")):
+        try:
+            with open(path, "rb") as f:
+                f.seek(max(0, os.path.getsize(path) - 400_000))
+                found = re.findall(rb'"(aiTitle|customTitle)":("(?:[^"\\]|\\.)*")', f.read())
+            if found:  # your own /rename wins over the generated title
+                kind, name = next((f for f in reversed(found) if f[0] == b"customTitle"), found[-1])
+                return json.loads(name)
+        except (OSError, ValueError):
+            pass
+    if agent == "codex" and (sid := data.get("session_id")):
+        try:
+            with open(os.path.expanduser("~/.codex/session_index.jsonl")) as f:
+                names = [json.loads(line).get("thread_name") for line in f if sid in line]
+            if names and names[-1]:
+                return names[-1]
+        except (OSError, ValueError):
+            pass
+    return f"{NAMES.get(agent, agent)} · {where}"
+
+
+# ------------------------------------------------------------------- state
+
+def path_for(surface):
+    # Named after the raw id so shell hooks can test for it without Python.
+    return os.path.join(RUN, f"0x{int(surface, 0):x}.json")
+
+
+def load(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def save(path, state):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, path)
+
+
+def waiting():
+    """Waiting calls, the most urgent first: questions, then oldest."""
+    found = []
+    for name in os.listdir(RUN) if os.path.isdir(RUN) else []:
+        if name.endswith(".json") and (s := load(os.path.join(RUN, name))):
+            if stat(s["agent_pid"]):
+                found.append(s)
+            else:
+                drop(s["surface"])
+    return sorted(found, key=lambda s: (["input", "failed", "done"].index(s["kind"]), s["since"]))
+
+
+def note(surface, status, title=None, text=None):
+    """What `watch` shows for an agent that is not waiting for you."""
+    path = path_for(surface) + ".last"
+    old = load(path) or {}
+    save(path, {"status": status, "since": time.time(), "title": title or old.get("title"), "text": text or old.get("text", "")})
+
+
+class Lock:
+    def __enter__(self):
+        os.makedirs(RUN, mode=0o700, exist_ok=True)
+        self.f = open(os.path.join(RUN, "lock"), "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+
+    def __exit__(self, *_):
+        self.f.close()
+
+
+def stop_waiter(state):
+    pid = state.get("waiter")
+    if pid and any(os.path.basename(a) == "agentbell" for a in cmdline(pid)):
+        try:
+            os.kill(pid, signal.SIGTERM)  # the waiter closes its own popup
+        except ProcessLookupError:
+            pass
+
+
+def drop(surface):
+    path = path_for(surface)
+    if state := load(path):
+        stop_waiter(state)
+        set_tint(state["tty"], None)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
+# ------------------------------------------------------------------- hooks
+
+def payload():
+    if sys.stdin is None or sys.stdin.isatty():
+        return {}
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
+def first(data, *keys):
+    for k in keys:
+        if isinstance(v := data.get(k), str) and v.strip():
+            return " ".join(v.split())[:220]
+    return ""
+
+
+def question_key(data):
+    """Identifies the tool call being asked about, so that some *other* tool
+    finishing (a subagent, a parallel call) does not cancel the question."""
+    tool = data.get("tool_name") or data.get("toolName")
+    if not tool:
+        return None
+    if tool in ("AskUserQuestion", "ExitPlanMode"):  # their input comes back with the answers added
+        return tool
+    args = data.get("tool_input", data.get("toolArgs"))
+    return hashlib.sha1(json.dumps([tool, args], sort_keys=True).encode()).hexdigest()
+
+
+def describe(data):
+    text = first(data, "message", "last_assistant_message", "last-assistant-message", "text")
+    if text:
+        return text
+    if isinstance(error := data.get("error"), dict):
+        return first(error, "message")
+    if error:
+        return str(error)[:220]
+    if prompt := first(data, "lastUserInput"):  # agy does not report its answer
+        return f"You asked: {prompt}"
+    tool, args = data.get("tool_name") or "", data.get("tool_input")
+    if isinstance(args, dict):
+        if isinstance(qs := args.get("questions"), list) and qs and isinstance(qs[0], dict):
+            return first(qs[0], "question")
+        if detail := first(args, "command", "file_path", "url", "description"):
+            return f"{tool}: {detail}"
+    return tool and f"Wants to use {tool}"
+
+
+def base(data):
+    return os.path.basename((data.get("cwd") or os.getcwd()).rstrip("/")) or "/"
+
+
+def is_noise(agent, kind, data):
+    """Events that end a turn without anything for a person to look at."""
+    if agent == "agy" and kind == "done":
+        return (data.get("fullyIdle") is False or data.get("terminationReason") == "USER_CANCELED"
+                or data.get("conversationId") != data.get("rootConversationId", data.get("conversationId")))
+    return False
+
+
+def hook(agent, kind, surface=None):
+    data = payload()
+    if is_noise(agent, kind, data):
+        return
+    if agent == "agy" and kind == "done" and (data.get("error") or data.get("terminationReason") == "ERROR"):
+        kind = "failed"
+    if surface:
+        pid = find_surface(surface)
+    else:
+        pid = find_agent(agent)
+        env = environ(pid) if pid else {}
+        # Herdr and Orca panes have their own alerts, and the surface id there
+        # belongs to whichever tab first started their server.
+        if env.get("HERDR_ENV") == "1" or env.get("ORCA_PANE_KEY"):
+            return
+        surface = env.get("GHOSTTY_SURFACE_ID")
+    if not (pid and surface):
+        return
+    if not data.get("cwd"):  # Hermes hooks run in its gateway, not in the tab's folder
+        try:
+            data["cwd"] = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            pass
+    if kind in ("clear", "resume"):
+        with Lock():
+            state = load(path_for(surface))
+            if kind == "resume" and state:
+                # The question was answered in the terminal: only that ends it.
+                if state["kind"] != "input" or state.get("key") not in (None, question_key(data)):
+                    return
+            drop(surface)
+        if kind == "resume":
+            note(surface, "working")
+        if agent == "hermes" and data.get("working"):  # the others animate their own title
+            set_title(stat(pid)[1], f"{config()['mark_working']} {topic(agent, data, base(data))}")
+        # A prompt, not the end of a session or a later step of the same turn.
+        if kind == "clear" and data.get("hook_event_name") != "SessionEnd" and "reason" not in data and not data.get("invocationNum"):
+            mark = config()["mark_working"] + " " if agent in ("hermes", "agy") else ""
+            name = topic(agent, data, base(data))
+            note(surface, "working", name, first(data, "prompt", "lastUserInput"))
+            detach("learn", surface, stat(pid)[1], mark + name)
+        return
+    call(agent, kind, surface, pid, describe(data), base(data), question_key(data), topic(agent, data, base(data)))
+
+
+def agy_title():
+    """Antigravity has no approval hook, but it runs its `title` command on
+    every state change, and that says when a confirmation is pending. What we
+    print becomes the tab title."""
+    raw = sys.stdin.read()
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return
+    pid = find_agent("agy")
+    env = environ(pid) if pid else {}
+    surface = env.get("GHOSTTY_SURFACE_ID")
+    if not surface or env.get("HERDR_ENV") == "1" or env.get("ORCA_PANE_KEY"):
+        return
+    state = load(path_for(surface))
+    asked = bool(state and state["kind"] == "input")
+    if data.get("tool_confirmation_pending"):
+        if not asked:
+            call("agy", "input", surface, pid, "Waiting for your approval", base(data), title=topic("agy", data, base(data)))
+            state = load(path_for(surface))
+    elif asked:
+        with Lock():
+            drop(surface)
+        state = None
+    cfg = config()
+    busy = data.get("agent_state") not in ("idle", "authenticating", None)
+    mark = cfg["mark_" + state["kind"]] if state else cfg["mark_working"] if busy else ""
+    print(f"{mark} {topic('agy', data, base(data))}".strip())
+
+
+def detach(*args):
+    """Run ourselves so that we outlive the hook and its process group."""
+    return subprocess.Popen([sys.executable, os.path.realpath(__file__), *args], start_new_session=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def call(agent, kind, surface, pid, text, where, key=None, title=None):
+    path = path_for(surface)
+    with Lock():
+        old = load(path)
+        # An agent may report one question through two hooks; ring once.
+        if old and old["kind"] == kind == "input" and time.time() - old["since"] < 15:
+            return
+        if old:
+            stop_waiter(old)
+        state = {"agent": agent, "kind": kind, "surface": surface, "agent_pid": pid, "text": text, "key": key,
+                 "where": where, "title": title or f"{NAMES.get(agent, agent)} · {where}", "tty": stat(pid)[1], "since": time.time()}
+        save(path, state)
+        note(surface, "idle", state["title"], text)
+        # BEL makes Ghostty mark the tab with a bell until you visit it, and
+        # highlight its taskbar entry.
+        tty_write(state["tty"], "\a")
+        waiter = detach("wait", path)
+        save(path, state | {"waiter": waiter.pid})
+
+
+# ---------------------------------------------------------------- jumping
+
+def ghostty_active():
+    try:
+        out = subprocess.run(["kdotool", "getactivewindow", "getwindowclassname"], capture_output=True, text=True, timeout=2)
+        return GHOSTTY in out.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def present(surface, token=""):
+    """Focus the exact tab and split. The token lets KWin raise the window."""
+    platform = f"{{'activation-token': <'{token}'>}}" if re.fullmatch(r"[\w.:/-]+", token or "") else "{}"
+    subprocess.run(["gdbus", "call", "--session", "--dest", GHOSTTY, "--object-path", "/com/mitchellh/ghostty",
+                    "--method", "org.gtk.Actions.Activate", "present-surface",
+                    f"[<uint64 {int(surface, 0)}>]", platform], stdout=subprocess.DEVNULL, timeout=5)
+    time.sleep(0.25)
+    if not ghostty_active():
+        try:
+            subprocess.run(["kdotool", "search", "--class", GHOSTTY, "windowactivate"], stdout=subprocess.DEVNULL, timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+# ------------------------------------------------- the notification owner
+
+def wait(path):
+    import html
+    from gi.repository import Gio, GLib
+
+    cfg, state = config(), load(path)
+    if not state:
+        return
+    asking = state["kind"] == "input"
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    loop = GLib.MainLoop()
+    dest = ("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications")
+    me = {"id": 0, "token": "", "reminders": 0}
+
+    name = NAMES.get(state["agent"], state["agent"])
+    title = f"{name} {dict(input='needs you', failed='failed', done='is done')[state['kind']]} · {state['where']}"
+    seconds = 0 if asking else cfg["done_timeout"]
+    popup = cfg["popup"] and (asking or cfg["popup_done_in_ghostty"] or not ghostty_active())
+    tty, marked = state["tty"], f"{cfg['mark_' + state['kind']]} {state['title']}"
+    me["here"], me["read"] = None, None  # unknown until the first look
+
+    def notify():
+        hints = {"desktop-entry": GLib.Variant("s", GHOSTTY), "urgency": GLib.Variant("y", 2 if asking else 1)}
+        if cfg["sound"]:
+            hints["sound-name"] = GLib.Variant("s", cfg["sound_" + state["kind"]])
+        args = GLib.Variant("(susssasa{sv}i)", (
+            "Ghostty", me["id"], {"input": "dialog-question", "failed": "dialog-error"}.get(state["kind"], GHOSTTY), title, html.escape(state["text"], quote=False),
+            ["default", "Go to tab", "go", "Go to tab"], hints, int(seconds * 1000)))
+        me["id"] = bus.call_sync(*dest, "Notify", args, None, 0, 5000).unpack()[0]
+
+    def finish(remove):
+        if remove:
+            with Lock():
+                if (load(path) or {}).get("waiter") == os.getpid():
+                    os.unlink(path)
+        loop.quit()
+
+    def on_signal(_bus, _sender, _path, _iface, signal_name, params):
+        nid, value = params.unpack()
+        if nid != me["id"]:
+            return
+        if signal_name == "ActivationToken":
+            me["token"] = value
+        elif signal_name == "ActionInvoked":
+            me["id"] = 0
+            present(state["surface"], me["token"])
+            if not asking:
+                return terminate()
+            learn_name(state["surface"], tty, marked)  # we just put you in this tab
+            hold()
+        elif signal_name == "NotificationClosed":
+            # Swiped away or expired: the popup is over, but the tab is still
+            # waiting, so its colours and `agentbell next` stay.
+            me["id"], me["reminders"] = 0, cfg["remind_max"]
+
+    def remind():
+        if me["reminders"] >= cfg["remind_max"]:
+            return False
+        me["reminders"] += 1
+        notify()
+        return me["reminders"] < cfg["remind_max"]
+
+    def hold():
+        """Show the marks while you are elsewhere; runs every second."""
+        if not stat(state["agent_pid"]):
+            return terminate()
+        here = looking_at(state["surface"], tty, marked if asking or me["here"] is False else state["title"])
+        if me["here"] is False and not here and last_read(tty) != me["read"]:
+            # Input arrived although we cannot see you here: a tab renamed by
+            # hand since your last prompt. Never leave its colour stuck.
+            here = True
+            learn_name(state["surface"], tty, marked if asking else state["title"])
+        if here and not asking:
+            set_title(tty, state["title"])
+            return terminate()  # you have seen it
+        if here != me["here"]:
+            # A question stays open while you look at it, and its colour comes
+            # back if you leave without answering.
+            set_tint(tty, None if here else cfg["tint_" + state["kind"]])
+            if here:
+                close_popup()
+            elif me["here"] is None and popup:
+                notify()
+            me["here"], me["read"] = here, last_read(tty)
+            if not here:
+                set_title(tty, marked)
+        return True
+
+    def close_popup():
+        nid, me["id"] = me["id"], 0
+        if nid:
+            bus.call_sync(*dest, "CloseNotification", GLib.Variant("(u)", (nid,)), None, 0, 2000)
+
+    def terminate():
+        close_popup()
+        set_tint(tty, None)
+        finish(True)
+        return False
+
+    # Signal handler first, so a `clear` that arrives early is not lost.
+    GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, terminate)
+    bus.signal_subscribe(dest[0], dest[2], None, dest[1], None, 0, on_signal)
+    # Claude and Codex set their final title a moment after their hook ran.
+    GLib.timeout_add(200, lambda: hold() and False)
+    if popup and asking and cfg["remind_every"] and cfg["remind_max"]:
+        GLib.timeout_add_seconds(int(cfg["remind_every"]), remind)
+    GLib.timeout_add_seconds(1, hold)
+    loop.run()
+
+
+# --------------------------------------------------------------------- cli
+
+def ago(since):
+    s = int(time.time() - since)
+    return f"{s}s" if s < 60 else f"{s // 60}m" if s < 3600 else f"{s // 3600}h{s % 3600 // 60:02d}m"
+
+
+def main(argv):
+    match argv:
+        case ["hook", agent, ("done" | "failed" | "input" | "resume" | "clear") as kind, *rest]:
+            try:
+                hook(agent, kind, rest[1] if rest[:1] == ["--surface"] and len(rest) > 1 else None)
+            except Exception as e:  # a bell must never break the agent
+                print(f"agentbell: {e}", file=sys.stderr)
+            if agent == "agy":
+                print("{}")  # its hooks must answer with a JSON object
+        case ["agy-title"]:
+            try:
+                agy_title()
+            except Exception as e:
+                print(f"agentbell: {e}", file=sys.stderr)
+        case ["learn", surface, tty, title]:
+            learn_name(surface, tty, title)
+        case ["wait", path]:
+            wait(path)
+        case ["watch"]:
+            import watch
+            return watch.main(sys.modules[__name__])
+        case ["next"]:
+            calls = waiting()
+            if not calls:
+                print("Nobody is waiting.")
+                return 1
+            present(calls[0]["surface"], os.environ.get("XDG_ACTIVATION_TOKEN", ""))
+            with Lock():
+                drop(calls[0]["surface"])
+        case ["list"]:
+            for s in waiting():
+                mark = "needs you" if s["kind"] == "input" else s["kind"]
+                print(f"{NAMES.get(s['agent'], s['agent']):<12} {mark:<10} {ago(s['since']):>6}  {s['where']}  {s['text'][:70]}")
+        case ["clear"]:
+            for s in waiting():
+                with Lock():
+                    drop(s["surface"])
+        case ["test", *rest] if rest in ([], ["done"], ["failed"], ["input"]):
+            surface = os.environ.get("GHOSTTY_SURFACE_ID")
+            pid = surface and find_surface(surface)
+            if not pid:
+                print("Run this inside a Ghostty tab.", file=sys.stderr)
+                return 1
+            call("agentbell", (rest or ["done"])[0], surface, pid, "Click to jump back to this tab.", base({}))
+        case _:
+            print(__doc__.strip())
+            return 0 if argv in ([], ["-h"], ["--help"]) else 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
