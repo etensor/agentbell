@@ -98,9 +98,12 @@ def copilot():
 
 def hermes():
     link, path = f"{HOME}/.hermes/plugins/agentbell", f"{HOME}/.hermes/config.yaml"
+    if not os.path.exists(path):
+        return print(f"  ! hermes: no {path} yet; start Hermes once, then run this again")
     if os.path.islink(link):
         os.unlink(link)
     if not REMOVE:
+        os.makedirs(os.path.dirname(link), exist_ok=True)
         os.symlink(f"{HERE}/hermes-plugin", link)
     # Line edits, so the rest of the YAML keeps its exact formatting.
     text = open(path).read()
@@ -121,7 +124,8 @@ def desktop():
     else:
         write(app, f"[Desktop Entry]\nType=Application\nName=Go to waiting agent\nComment=Jump to the Ghostty tab whose agent is waiting for you\n"
                    f"Exec={BIN} next\nIcon=com.mitchellh.ghostty\nNoDisplay=true\nStartupNotify=true\nX-KDE-Shortcuts=Meta+Shift+N\n")
-    subprocess.run(["kbuildsycoca6"], stderr=subprocess.DEVNULL)
+    if shutil.which("kbuildsycoca6"):
+        subprocess.run(["kbuildsycoca6"], stderr=subprocess.DEVNULL)
 
 
 ASK = "AskUserQuestion|ExitPlanMode"
